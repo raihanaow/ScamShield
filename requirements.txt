@@ -1,2 +1,8 @@
-streamlit
+streamlit>=1.40
+plotly
 pandas
+scikit-learn
+# opsional, hanya untuk menu "Model siap pakai (Hugging Face)" di versi terminal/Tkinter.
+# JANGAN diaktifkan di Streamlit Cloud (torch terlalu besar):
+# transformers
+# torch
