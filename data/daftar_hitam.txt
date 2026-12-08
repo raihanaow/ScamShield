@@ -1,1 +1,0 @@
-# Domain berbahaya (satu per baris). Isi lewat menu Kelola daftar atau laporan pengguna.

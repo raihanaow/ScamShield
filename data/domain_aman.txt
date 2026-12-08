@@ -1,0 +1,7 @@
+google.com
+youtube.com
+github.com
+huggingface.co
+bca.co.id
+bri.co.id
+bankmandiri.co.id

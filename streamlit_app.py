@@ -1,36 +1,32 @@
-"""ScamShield - tampilan web (Streamlit).
+"""ScamShield - Tampilan Web (Streamlit).
 
-Tempel file ini sebagai streamlit_app.py. Letakkan di folder yang sama dengan
-folder `scamshield/` dan `data/` (atau satu tingkat di atasnya; dicari otomatis).
-Logika deteksi TIDAK diubah: file ini hanya memakai paket `scamshield`.
-
-Pengaturan opsional (Secrets di Streamlit Cloud):
-    ADMIN_PASSWORD = "kata-sandi-kamu"   # mengaktifkan edit daftar hitam/putih
+Letakkan file ini di folder yang sama dengan `scamshield/` dan `data/`.
+Jalankan dengan:
+    python -m streamlit run app_streamlit.py
 """
-import hmac
+from collections import Counter
+from datetime import datetime
 import html
 import inspect
 import os
-import re
 import sys
-import tempfile
-from collections import Counter
-from dataclasses import replace
-from datetime import datetime
-from types import SimpleNamespace
 
 import pandas as pd
 import streamlit as st
 
-st.set_page_config(page_title="ScamShield - Cek Pesan & Nomor Penipuan", page_icon="🛡️",
-                   layout="centered", initial_sidebar_state="collapsed")
+st.set_page_config(
+    page_title="ScamShield - Cek Pesan & Nomor Penipuan",
+    page_icon="🛡️",
+    layout="centered",
+    initial_sidebar_state="collapsed",
+)
 
 
 # ----------------------------------------------------------------------------- lokasi proyek
 def _cari_proyek() -> str:
     """Cari folder yang berisi paket `scamshield/` dan `data/`."""
     awal = os.path.dirname(os.path.abspath(__file__))
-    kandidat = [awal, os.path.join(awal, "Scam-Shield"), os.path.join(awal, "..")]
+    kandidat = [awal, os.path.join(awal, "scam-shield"), os.path.join(awal, "..")]
     for dasar, dirs, _ in os.walk(awal):
         if dasar[len(awal):].count(os.sep) >= 3:
             dirs[:] = []
@@ -44,18 +40,17 @@ def _cari_proyek() -> str:
 ROOT = _cari_proyek()
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+os.chdir(ROOT)
 
 try:
-    from scamshield import (AplikasiScamShield, Berkas, Konsol, PenganalisPesan, ScamShieldError)
-    from scamshield.preprocess import PHONE_ASING_RE, PHONE_RE, URL_RE
-except ImportError as e:  # paket belum terpasang / folder salah
+    from scamshield import ScamShieldEngine
+except ImportError as e:
     st.error(f"ScamShield tidak bisa dimulai: {e}")
-    st.info("Pastikan folder `scamshield/` dan `data/` ada di repo, dan `requirements.txt` berisi "
-            "`streamlit`, `pandas`, `scikit-learn`.")
+    st.info("Pastikan folder `scamshield/` dan `data/` berada di direktori yang sama dengan `app_streamlit.py`.")
     st.stop()
 
+
 # ----------------------------------------------------------------------------- konstanta
-AMBANG_LAPOR = 40
 LABEL = {"AMAN": "Aman", "WASPADA": "Waspada", "BAHAYA": "Bahaya"}
 KELAS = {"AMAN": "aman", "WASPADA": "waspada", "BAHAYA": "bahaya"}
 JUDUL_HASIL = {
@@ -63,34 +58,42 @@ JUDUL_HASIL = {
     "WASPADA": "Hati-hati, ada tanda mencurigakan",
     "BAHAYA": "Kemungkinan besar penipuan",
 }
-JUDUL_DAFTAR = {
-    "domain_hitam": "Domain berbahaya (daftar hitam)",
-    "domain_putih": "Domain tepercaya (daftar putih)",
-    "nomor_hitam": "Nomor berbahaya (daftar hitam)",
-    "nomor_putih": "Nomor tepercaya (daftar putih)",
-}
 CONTOH = {
-    "bank": ("🏦 Bank", "PERINGATAN: akun BCA Anda akan diblokir dalam 24 jam. Segera verifikasi di "
-                        "bit.ly/bca-verif dan masukkan kode OTP."),
-    "hadiah": ("🎁 Hadiah", "Selamat! Anda menang undian Rp50.000.000 dari Shopee. Klaim hadiah di "
-                            "cutt.ly/hadiah-shopee, transfer biaya admin Rp250.000."),
-    "paket": ("📦 Paket", "Paket Anda tertahan di gudang karena alamat tidak lengkap. Klik s.id/cek-paket "
-                          "dan install file resi.apk untuk melacak."),
-    "kerabat": ("💬 Kerabat", "Mah ini aku, nomor baru. HP lama rusak. Tolong transfer sekarang 500rb ke "
-                              "rekening 1234567890123, jangan bilang papa ya, urgent"),
-    "pinjol": ("💸 Pinjol", "Pinjaman cair 10 juta tanpa jaminan, tanpa BI checking! Cukup unggah KTP & "
-                            "selfie di pinjam-cepat.top. Hubungi 0857-1111-2233."),
-    "investasi": ("📈 Investasi", "Gabung grup VIP kami, modal 1 juta profit 10 juta dalam 3 hari dijamin! "
-                                  "Daftar di cuan-kilat.vip sekarang juga."),
-    "normal": ("✅ Normal", "Besok rapat jam 10 di ruang 3 ya, jangan lupa bawa laporan mingguan. Makasih!"),
+    "bank": (
+        "🏦 Bank",
+        "PERINGATAN: akun BCA Anda akan diblokir dalam 24 jam. Segera verifikasi di "
+        "http://klik-bca-verifikasi-akun.xyz dan masukkan kode OTP.",
+    ),
+    "hadiah": (
+        "🎁 Hadiah",
+        "SELAMAT! Akun Anda menang hadiah Rp 50.000.000. Segera klaim sebelum blokir "
+        "di http://klaim-hadiah-resmi-verif.xyz atau hubungi 081234567890.",
+    ),
+    "paket": (
+        "📦 Paket",
+        "Paket Anda tertahan di gudang karena alamat tidak lengkap. Klik www.cek-resi-paket.xyz "
+        "dan selesaikan biaya admin sekarang juga.",
+    ),
+    "kerabat": (
+        "💬 Kerabat",
+        "Mah ini aku, nomor baru. HP lama rusak. Tolong transfer sekarang 500rb ke "
+        "rekening 1234567890123, jangan bilang papa ya, urgent!",
+    ),
+    "pinjol": (
+        "💸 Pinjol",
+        "Promo pinjol bunga 0% cair 5 menit tanpa jaminan! Daftar sekarang dan klaim dana kaget "
+        "hubungi 085511223344.",
+    ),
+    "investasi": (
+        "📈 Investasi",
+        "Gabung grup VIP kami, modal 1 juta profit 10 juta dalam 3 hari dijamin! "
+        "Segera transfer sebelum batas waktu habis.",
+    ),
+    "normal": (
+        "✅ Normal",
+        "Halo, nanti malam jadi bahas proyek kelompok jam 8 di Discord atau Google Meet?",
+    ),
 }
-KATA_MENDESAK = re.compile(
-    r"\b(segera|sekarang juga|urgent|24 jam|otp|pin|password|kata sandi|transfer|diblokir|dibekukan|"
-    r"hadiah|undian|klik|verifikasi|kode verifikasi|biaya admin|jangan (?:bilang|beritahu)\w*|rahasia)\b",
-    re.I)
-URL_I = re.compile(URL_RE.pattern, re.I)
-PHONE_I = re.compile(PHONE_RE.pattern, re.I)
-PHONE_ASING_I = re.compile(PHONE_ASING_RE.pattern, re.I)
 
 
 # ----------------------------------------------------------------------------- gaya (CSS)
@@ -121,7 +124,7 @@ footer{visibility:hidden;}
 .stApp button[kind="primary"]:hover, .stApp button[data-testid="stBaseButton-primary"]:hover,
 .stApp button[data-testid="stBaseButton-primaryFormSubmit"]:hover{
   background:var(--teal-tua); border-color:var(--teal-tua); color:#fff;}
-.stApp textarea, .stApp input{font-size:16px !important;}   /* cegah zoom otomatis di iPhone */
+.stApp textarea, .stApp input{font-size:16px !important;}
 
 /* tab bisa digeser di layar kecil */
 .stTabs [data-baseweb="tab-list"]{gap:.2rem; overflow-x:auto; scrollbar-width:none;}
@@ -155,14 +158,11 @@ footer{visibility:hidden;}
 .batang i{position:absolute; top:-4px; width:4px; height:18px; border-radius:2px; background:var(--tinta);
   transform:translateX(-2px); box-shadow:0 0 0 2px #fff;}
 
-/* pesan dengan sorotan */
-.pesan-sorot{padding:.9rem 1rem; border:1px solid var(--garis); border-radius:12px; background:#fff;
-  color:var(--tinta); line-height:1.7; white-space:pre-wrap; word-break:break-word;}
-.pesan-sorot mark.tautan{background:#FFD3CF; color:#7A120C; padding:0 .2rem; border-radius:4px; font-weight:600;}
-.pesan-sorot mark.kata{background:#FFE9A8; color:#5C3B00; padding:0 .2rem; border-radius:4px;}
-.legenda{font-size:.85rem; color:var(--pudar); margin:.4rem 0 0;}
-.legenda mark{padding:0 .35rem; border-radius:4px;}
-.legenda mark.tautan{background:#FFD3CF; color:#7A120C;} .legenda mark.kata{background:#FFE9A8; color:#5C3B00;}
+/* pill tag & entitas */
+.tag-wrap{display:flex; flex-wrap:wrap; gap:.4rem; margin:.35rem 0 .75rem;}
+.tag-pill{display:inline-block; padding:.22rem .7rem; border-radius:999px; font-size:.82rem; font-weight:600;
+  background:#E6F0F2; color:#0B3C42; border:1px solid #B8D4D8;}
+.tag-pill.risiko{background:#FCE8E6; color:#8C1D18; border-color:#F2B8B5;}
 
 .skala{display:flex; gap:.5rem; flex-wrap:wrap; margin:.4rem 0 1rem;}
 .skala span{padding:.3rem .7rem; border-radius:999px; font-size:.85rem; font-weight:600;}
@@ -208,7 +208,6 @@ HERO = """
 
 # ----------------------------------------------------------------------------- util tampilan
 def _lebar_penuh(fn) -> dict:
-    """Argumen 'tombol selebar kolom' yang cocok dengan versi Streamlit terpasang."""
     p = inspect.signature(fn).parameters
     if "width" in p:
         return {"width": "stretch"}
@@ -225,12 +224,11 @@ def tombol_form(label, **kw):
     return st.form_submit_button(label, **_lebar_penuh(st.form_submit_button), **kw)
 
 
-def tombol_unduh(label, **kw):
-    return st.download_button(label, **_lebar_penuh(st.download_button), **kw)
+def tombol_unduh(*args, **kw):
+    return st.download_button(*args, **_lebar_penuh(st.download_button), **kw)
 
 
 def kotak(**kw):
-    """Container berbingkai; tetap jalan di Streamlit versi lama."""
     try:
         return st.container(border=True, **kw)
     except TypeError:
@@ -238,41 +236,55 @@ def kotak(**kw):
 
 
 def kartu_skor(skor: int, tingkat: str, judul: str, sub: str = "") -> str:
-    k = KELAS[tingkat]
+    k = KELAS.get(tingkat, "aman")
     sub_html = f'<div class="sub">{html.escape(sub)}</div>' if sub else ""
-    return (f'<div class="hasil hasil-{k}" role="status">'
-            f'<div class="skor"><span class="angka">{skor}</span><span class="dari">dari 100</span></div>'
-            f'<div class="badan"><span class="chip">{LABEL[tingkat]}</span>'
-            f'<div class="judul">{html.escape(judul)}</div>{sub_html}'
-            f'<div class="batang"><i style="left:{max(0, min(100, skor))}%"></i></div></div></div>')
+    return (
+        f'<div class="hasil hasil-{k}" role="status">'
+        f'<div class="skor"><span class="angka">{skor}</span><span class="dari">dari 100</span></div>'
+        f'<div class="badan"><span class="chip">{LABEL.get(tingkat, tingkat)}</span>'
+        f'<div class="judul">{html.escape(judul)}</div>{sub_html}'
+        f'<div class="batang"><i style="left:{max(0, min(100, skor))}%"></i></div></div></div>'
+    )
 
 
-def sorot_pesan(teks: str) -> str:
-    """Tandai tautan/nomor (merah) dan kata bernada mendesak (kuning) pada pesan asli."""
-    spans = []
-    for pola in (URL_I, PHONE_I, PHONE_ASING_I):
-        spans += [(m.start(), m.end(), "tautan") for m in pola.finditer(teks)]
-    spans.sort()
-    utama, akhir = [], -1
-    for s, e, k in spans:
-        if s >= akhir:
-            utama.append((s, e, k))
-            akhir = e
-    for m in KATA_MENDESAK.finditer(teks):
-        if all(m.end() <= s or m.start() >= e for s, e, _ in utama):
-            utama.append((m.start(), m.end(), "kata"))
-    utama.sort()
-    keluar, pos = [], 0
-    for s, e, k in utama:
-        keluar.append(html.escape(teks[pos:s]))
-        keluar.append(f'<mark class="{k}">{html.escape(teks[s:e])}</mark>')
-        pos = e
-    keluar.append(html.escape(teks[pos:]))
-    return "".join(keluar), bool(utama)
+def render_pills(items: list[str], kata_risiko: set[str] | None = None, force_risiko: bool = False) -> str:
+    pills = []
+    for item in items:
+        is_bad = force_risiko or (
+            kata_risiko is not None and any(k in item.lower() for k in kata_risiko)
+        )
+        cls = "tag-pill risiko" if is_bad else "tag-pill"
+        pills.append(f'<span class="{cls}">{html.escape(item)}</span>')
+    return f'<div class="tag-wrap">{"".join(pills)}</div>'
 
 
 def daftar_poin(items) -> str:
     return "\n".join(f"- {x}" for x in items) if items else "- (tidak ada)"
+
+
+def saran_tindakan(status: str, urls: list[str], nomor_hp: list[str]) -> list[str]:
+    if status == "BAHAYA":
+        saran = []
+        if urls:
+            saran.append("Jangan klik tautan di pesan.")
+        saran.append("Jangan bagikan OTP, PIN, atau password kepada siapa pun.")
+        saran.append("Buka aplikasi atau situs resmi dengan mengetik alamatnya sendiri.")
+        if nomor_hp:
+            saran.append("Blokir nomor pengirim maupun kontak yang tercantum.")
+        saran.append("Laporkan ke pihak berwenang atau layanan resmi lembaga terkait.")
+        return saran
+    if status == "WASPADA":
+        return [
+            "Jangan terburu-buru merespons tekanan atau batas waktu dalam pesan.",
+            "Verifikasi kebenaran informasi langsung melalui kontak resmi instansi terkait.",
+            "Hindari mengklik tautan atau mengunduh file yang tidak dikenal.",
+            "Cek reputasi nomor pengirim di tab **Nomor** sebelum membalas.",
+        ]
+    return [
+        "Tidak ditemukan indikator penipuan yang menonjol.",
+        "Tetap jaga kerahasiaan kode OTP, PIN, dan kata sandi akunmu.",
+        "Pastikan pengirim memang pihak atau kenalan yang kamu ketahui.",
+    ]
 
 
 def panduan_terlanjur() -> None:
@@ -285,65 +297,49 @@ def panduan_terlanjur() -> None:
         "Kontak OJK **157** (WhatsApp 081 157 157 157). Makin cepat dilaporkan, makin besar peluang dana "
         "diamankan.\n"
         "- **Simpan bukti**: tangkapan layar pesan, nomor pengirim, dan bukti transfer.\n"
-        "- Ketik sendiri alamat situs resmi di browser. Ada situs palsu yang memakai nama IASC.")
+        "- Ketik sendiri alamat situs resmi di browser. Ada situs palsu yang memakai nama IASC."
+    )
 
 
 # ----------------------------------------------------------------------------- mesin deteksi
-class KonsolDiam(Konsol):
-    """Konsol tanpa keluaran (aplikasi web tidak memakai terminal)."""
-
-    def cetak(self, teks: str = "") -> None:
-        pass
-
-    def tanya(self, prompt: str = "") -> str:
-        raise EOFError
+@st.cache_resource(show_spinner="Memuat ScamShield & model AI ke memori...")
+def muat_mesin() -> ScamShieldEngine:
+    return ScamShieldEngine()
 
 
-class KonsolTangkap(KonsolDiam):
-    def __init__(self):
-        self.baris = []
-
-    def cetak(self, teks: str = "") -> None:
-        self.baris.extend(str(teks).split("\n"))
-
-
-@st.cache_resource(show_spinner="Menyiapkan model deteksi (hanya saat pertama kali)...")
-def muat_mesin(root: str):
-    app = AplikasiScamShield.bangun(Berkas(os.path.join(root, "data")), konsol=KonsolDiam())
-    ktx = app.konteks
-    # Analis khusus web: tidak menulis teks pesan ke riwayat.csv bersama (privasi pengunjung).
-    try:
-        a = ktx.analis
-        analis = PenganalisPesan(a._strategi, a._hitam, a._putih, None)
-    except AttributeError:
-        analis = ktx.analis
-    return SimpleNamespace(app=app, ktx=ktx, analis=analis, pemeriksa=ktx.pemeriksa_nomor, daftar=ktx.daftar)
-
-
-mesin = muat_mesin(ROOT)
+engine = muat_mesin()
 
 # ----------------------------------------------------------------------------- state sesi
 S = st.session_state
-for k, v in {"teks_pesan": "", "hasil_pesan": None, "teks_dicek": "", "hasil_nomor": None,
-             "riwayat": [], "admin": False, "dilaporkan": set(), "evaluasi": None}.items():
+for k, v in {
+    "teks_pesan": "",
+    "hasil_pesan": None,
+    "hasil_nomor": None,
+    "riwayat": [],
+}.items():
     S.setdefault(k, v)
 
 
 def catat_riwayat(h) -> None:
-    S.riwayat.append({"waktu": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "skor": h.skor,
-                      "tingkat": h.tingkat.value, "jenis": h.jenis,
-                      "domain": ";".join(h.pesan.domain), "nomor": ";".join(h.pesan.nomor),
-                      "cuplikan": h.pesan.teks_asli[:60]})
+    S.riwayat.append({
+        "waktu": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "skor": h.skor_risiko,
+        "tingkat": h.status,
+        "jenis": h.kategori if h.kategori != "NORMAL" else "-",
+        "url": ";".join(h.urls),
+        "nomor": ";".join(h.nomor_hp),
+        "cuplikan": h.teks[:60],
+    })
 
 
 def periksa_pesan(teks: str) -> None:
-    try:
-        h = mesin.analis.periksa(teks)
-    except ScamShieldError as e:
+    bersih = teks.strip()
+    if not bersih:
         S.hasil_pesan = None
-        st.warning(str(e))
+        st.warning("Silakan masukkan teks pesan atau link terlebih dahulu.")
         return
-    S.hasil_pesan, S.teks_dicek = h, teks.strip()
+    h = engine.analisis_pesan(bersih)
+    S.hasil_pesan = h
     catat_riwayat(h)
 
 
@@ -353,15 +349,17 @@ def pakai_contoh(kunci: str) -> None:
 
 
 def hapus_pesan() -> None:
-    S.teks_pesan, S.hasil_pesan = "", None
+    S.teks_pesan = ""
+    S.hasil_pesan = None
 
 
 # ----------------------------------------------------------------------------- halaman
 st.markdown(CSS, unsafe_allow_html=True)
 st.markdown(HERO, unsafe_allow_html=True)
 
-tab_pesan, tab_nomor, tab_daftar, tab_riwayat, tab_eval, tab_info = st.tabs(
-    ["🔎 Pesan", "📞 Nomor", "📋 Daftar", "🕘 Riwayat", "📊 Evaluasi", "ℹ️ Tentang"])
+tab_pesan, tab_nomor, tab_riwayat, tab_info = st.tabs(
+    ["🔎 Pesan", "📞 Nomor", "🕘 Riwayat", "ℹ️ Tentang"]
+)
 
 # ============================================================================= tab: pesan
 with tab_pesan:
@@ -375,8 +373,12 @@ with tab_pesan:
             with kol:
                 tombol(nama, key=f"contoh_{kunci}", on_click=pakai_contoh, args=(kunci,))
 
-    st.text_area("Tempel pesan WhatsApp atau SMS di sini", key="teks_pesan", height=160,
-                 placeholder="Contoh: Selamat! Anda menang undian Rp50 juta. Klik bit.ly/klaim-hadiah sekarang juga...")
+    st.text_area(
+        "Tempel pesan WhatsApp atau SMS di sini",
+        key="teks_pesan",
+        height=160,
+        placeholder="Tempelkan pesan WhatsApp, SMS, email, atau URL di sini...",
+    )
     st.caption(f"{len(S.teks_pesan)} karakter. Teks pesan tidak disimpan di server.")
 
     kol_a, kol_b = st.columns([3, 1])
@@ -386,185 +388,112 @@ with tab_pesan:
         tombol("Hapus", key="btn_hapus", on_click=hapus_pesan)
 
     if periksa or S.pop("jalankan_pesan", False):
-        with st.spinner("Menganalisis pesan..."):
+        with st.spinner("Menganalisis spam, scam, dan link phishing..."):
             periksa_pesan(S.teks_pesan)
 
     h = S.hasil_pesan
     if h is None:
         st.info("Belum ada hasil. Tempel pesan lalu tekan **Periksa pesan**, atau klik salah satu contoh di atas.")
     else:
-        sub = f"Jenis: {h.jenis}" if h.jenis != "-" else "Tidak ada pola penipuan yang menonjol"
-        st.markdown(kartu_skor(h.skor, h.tingkat.value, JUDUL_HASIL[h.tingkat.value], sub),
-                    unsafe_allow_html=True)
+        sub = f"Jenis: {h.kategori}" if h.kategori != "NORMAL" else "Tidak ada pola penipuan yang menonjol"
+        st.markdown(
+            kartu_skor(h.skor_risiko, h.status, JUDUL_HASIL[h.status], sub),
+            unsafe_allow_html=True,
+        )
 
         kiri, kanan = st.columns(2)
         with kiri, kotak():
-            st.markdown("**Kenapa hasilnya begini?**")
+            st.markdown("**Rincian Analisis**")
             st.markdown(daftar_poin(h.alasan))
+
+            st.markdown("**URL terdeteksi**")
+            if h.urls:
+                st.markdown(render_pills(h.urls, force_risiko=(h.status != "AMAN")), unsafe_allow_html=True)
+            else:
+                st.caption("-")
+
+            st.markdown("**Nomor HP terdeteksi**")
+            if h.nomor_hp:
+                st.markdown(render_pills(h.nomor_hp), unsafe_allow_html=True)
+            else:
+                st.caption("-")
+
         with kanan, kotak():
             st.markdown("**Yang sebaiknya kamu lakukan**")
-            st.markdown(daftar_poin(h.tindakan))
+            st.markdown(daftar_poin(saran_tindakan(h.status, h.urls, h.nomor_hp)))
 
-        teks_sorot, ada = sorot_pesan(S.teks_dicek or h.pesan.teks_asli)
-        with st.expander("Bagian pesan yang dicurigai", expanded=ada):
-            st.markdown(f'<div class="pesan-sorot">{teks_sorot}</div>'
-                        '<p class="legenda"><mark class="tautan">merah</mark> tautan atau nomor &nbsp; '
-                        '<mark class="kata">kuning</mark> kata yang sering dipakai untuk mendesak</p>',
-                        unsafe_allow_html=True)
-            if h.pesan.domain:
-                st.caption("Domain: " + ", ".join(h.pesan.domain))
-            if h.pesan.nomor:
-                st.caption("Nomor: " + ", ".join(h.pesan.nomor))
-
-        if h.mirip:
-            with st.expander("Pesan paling mirip di dataset"):
-                for t in h.mirip:
-                    st.markdown(f"- **{t.label}** ({t.kemiripan:.0%} mirip): {t.teks[:140]}")
-
-        if h.tingkat.value == "BAHAYA":
+        if h.status == "BAHAYA":
             with st.expander("Sudah terlanjur klik atau transfer?"):
                 panduan_terlanjur()
 
-        if h.skor >= AMBANG_LAPOR and (h.pesan.domain or h.pesan.nomor):
-            kunci_lapor = "pesan:" + h.pesan.teks_asli
-            if kunci_lapor in S.dilaporkan:
-                st.success("Terima kasih, domain dan nomor dari pesan ini sudah dilaporkan.")
-            elif tombol("🚩 Laporkan domain dan nomor ini", key="btn_lapor_pesan"):
-                try:
-                    baru_d = mesin.analis.laporkan(h)
-                    baru_n = [n for n in h.pesan.nomor if mesin.pemeriksa.laporkan(n, h.jenis)]
-                    mesin.ktx.simpan_daftar()
-                except ScamShieldError as e:
-                    st.error(str(e))
-                else:
-                    S.dilaporkan.add(kunci_lapor)
-                    st.toast(f"{len(baru_d)} domain dan {len(baru_n)} nomor masuk daftar hitam.", icon="🚩")
-                    st.rerun()
-
 # ============================================================================= tab: nomor
 with tab_nomor:
-    st.markdown("Masukkan nomor yang menghubungimu. Format bebas: `0812-3456-7890`, `+62 812...`, atau `62812...`.")
+    st.markdown(
+        "Masukkan nomor telepon untuk mengecek reputasi berdasarkan tag kontak (`data/tags_nomor.json`)."
+    )
     with st.form("form_nomor", clear_on_submit=False):
-        nomor_in = st.text_input("Nomor telepon", placeholder="0812-3456-7890", key="nomor_in")
-        kirim_nomor = tombol_form("Periksa nomor", type="primary")
+        nomor_in = st.text_input(
+            "Nomor telepon",
+            placeholder="Contoh: 081234567890 atau +6281234567890",
+            key="nomor_in",
+        )
+        kirim_nomor = tombol_form("Cek Nomor", type="primary")
+
     if kirim_nomor:
-        try:
-            S.hasil_nomor = mesin.pemeriksa.periksa(nomor_in)
-        except ScamShieldError as e:
+        if not nomor_in.strip():
             S.hasil_nomor = None
-            st.warning(str(e))
+            st.warning("Silakan masukkan nomor telepon terlebih dahulu.")
+        else:
+            S.hasil_nomor = engine.cek_nomor(nomor_in.strip())
 
     hn = S.hasil_nomor
     if hn is None:
-        st.info("Belum ada hasil. Ketik nomor lalu tekan **Periksa nomor** (atau tekan Enter).")
+        st.info("Belum ada hasil. Ketik nomor lalu tekan **Cek Nomor** (atau tekan Enter).")
     else:
-        judul_n = {"AMAN": "Tidak ada indikasi mencurigakan", "WASPADA": "Hati-hati dengan nomor ini",
-                   "BAHAYA": "Nomor ini sangat mencurigakan"}[hn.tingkat.value]
-        st.markdown(kartu_skor(hn.skor, hn.tingkat.value, judul_n, f"{hn.nomor} · {hn.operator}"),
-                    unsafe_allow_html=True)
+        judul_n = {
+            "AMAN": "Nomor berstatus AMAN / belum ada tag berisiko",
+            "WASPADA": "Nomor berstatus WASPADA — perhatikan tag yang muncul",
+            "BAHAYA": "Nomor memiliki indikasi risiko BAHAYA berdasarkan tag",
+        }[hn.status]
+        st.markdown(
+            kartu_skor(hn.skor_risiko, hn.status, judul_n, f"Nomor Normal: {hn.nomor} · {hn.sumber}"),
+            unsafe_allow_html=True,
+        )
         with kotak():
-            st.markdown("**Alasan penilaian**")
-            st.markdown(daftar_poin(hn.alasan))
-            for g in hn.sumber_gagal:
-                st.warning(g)
-            st.caption("Sumber data: " + ", ".join(mesin.pemeriksa.nama_sumber)
-                       + ". Nomor yang belum pernah dilaporkan belum tentu aman.")
-
-        if hn.skor >= 1 or True:
-            if ("nomor:" + hn.nomor) in S.dilaporkan:
-                st.success("Terima kasih, nomor ini sudah kamu laporkan.")
+            st.markdown("**Tag kontak**")
+            if hn.tags:
+                st.markdown(
+                    render_pills(hn.tags, kata_risiko=engine.pemeriksa_nomor.KATA_TAG_BERISIKO),
+                    unsafe_allow_html=True,
+                )
             else:
-                with st.expander("Laporkan nomor ini sebagai penipuan"):
-                    kategori = st.selectbox("Jenis penipuan", ["Tidak tahu", "Phishing / akun bank", "Hadiah palsu",
-                                                               "Mengaku kerabat", "Pinjol ilegal", "Investasi palsu",
-                                                               "Paket / APK palsu", "Lainnya"], key="kat_nomor")
-                    if tombol("🚩 Kirim laporan", key="btn_lapor_nomor"):
-                        try:
-                            mesin.pemeriksa.laporkan(hn.nomor, "" if kategori == "Tidak tahu" else kategori)
-                            mesin.ktx.simpan_daftar()
-                        except ScamShieldError as e:
-                            st.error(str(e))
-                        else:
-                            S.dilaporkan.add("nomor:" + hn.nomor)
-                            st.toast("Nomor dicatat di daftar hitam.", icon="🚩")
-                            st.rerun()
+                st.caption("(belum ada tag tersimpan)")
 
-# ============================================================================= tab: daftar
-with tab_daftar:
-    st.markdown("Daftar yang dipakai aplikasi untuk menilai domain dan nomor. Daftar putih (tepercaya) "
-                "mengalahkan semua penilaian lain, jadi perubahannya dibatasi untuk admin.")
-    kunci_daftar = st.selectbox("Pilih daftar", list(mesin.daftar), format_func=lambda k: JUDUL_DAFTAR[k])
-    obj, path_daftar = mesin.daftar[kunci_daftar]
-    isi = obj.daftar_teks()
-    st.metric("Jumlah entri", len(isi))
-    cari = st.text_input("Cari", placeholder="Ketik sebagian domain atau nomor", key="cari_daftar")
-    tampil = [x for x in isi if cari.strip().lower() in x.lower()] if cari.strip() else isi
-    if tampil:
-        st.dataframe(pd.DataFrame({"Entri": tampil}), hide_index=True, height=min(420, 40 + 35 * len(tampil)))
-    else:
-        st.info("Tidak ada entri yang cocok.")
+            st.markdown("**Catatan**")
+            st.markdown(daftar_poin(hn.alasan))
+            st.caption(f"Sumber data: {hn.sumber}")
 
-    with st.expander("🔒 Kelola daftar (khusus admin)"):
-        try:
-            sandi = st.secrets.get("ADMIN_PASSWORD", "")
-        except Exception:
-            sandi = ""
-        if not sandi:
-            st.info("Mode admin belum aktif. Tambahkan `ADMIN_PASSWORD` di **Secrets** (Settings aplikasi di "
-                    "Streamlit Cloud) untuk mengaktifkannya.")
-        elif not S.admin:
-            masuk = st.text_input("Kata sandi admin", type="password", key="sandi_admin")
-            if tombol("Masuk", key="btn_admin") and hmac.compare_digest(str(masuk), str(sandi)):
-                S.admin = True
-                st.rerun()
-            elif masuk:
-                st.caption("Kata sandi belum cocok.")
-        else:
-            st.success("Mode admin aktif.")
-            with st.form(f"tambah_{kunci_daftar}", clear_on_submit=True):
-                baru = st.text_input("Tambah entri", placeholder="contoh.com atau 0812xxxxxxx")
-                if tombol_form("Tambah"):
-                    try:
-                        ok = obj.tambah(baru)
-                        mesin.ktx.simpan_daftar()
-                        st.toast("Ditambahkan." if ok else "Sudah ada.", icon="✅")
-                    except ScamShieldError as e:
-                        st.error(str(e))
-            hapus = st.multiselect("Hapus entri", [x.split("  (")[0] for x in isi], key=f"hapus_{kunci_daftar}")
-            if hapus and tombol("Hapus yang dipilih", key=f"btn_hapus_{kunci_daftar}"):
-                try:
-                    for x in hapus:
-                        obj.hapus(x)
-                    mesin.ktx.simpan_daftar()
-                except ScamShieldError as e:
-                    st.error(str(e))
+    st.divider()
+    with kotak():
+        st.markdown("**Tambah Tag Baru ke Nomor**")
+        st.caption("Simpan tag kontak baru ke `data/tags_nomor.json`")
+        with st.form("form_tambah_tag", clear_on_submit=True):
+            f_col1, f_col2 = st.columns(2)
+            no_tag = f_col1.text_input("Nomor HP", placeholder="081234567890")
+            tag_baru = f_col2.text_input("Tag / Label", placeholder="Contoh: Penipu, Pinjol, Kurir")
+            simpan_tag = tombol_form("Simpan Tag")
+
+            if simpan_tag:
+                if not no_tag.strip() or not tag_baru.strip():
+                    st.warning("Isi nomor HP dan tag terlebih dahulu.")
                 else:
-                    st.rerun()
-            unggah = st.file_uploader("Impor dari file (.txt untuk domain, .csv untuk nomor)", key=f"impor_{kunci_daftar}")
-            if unggah is not None and tombol("Impor file", key=f"btn_impor_{kunci_daftar}"):
-                with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(unggah.name)[1]) as tmp:
-                    tmp.write(unggah.getvalue())
-                try:
-                    n = obj.impor(tmp.name)
-                    mesin.ktx.simpan_daftar()
-                    st.toast(f"{n} entri baru diimpor.", icon="📥")
-                except ScamShieldError as e:
-                    st.error(str(e))
-                finally:
-                    os.unlink(tmp.name)
-            with tempfile.NamedTemporaryFile(delete=False) as tmp:
-                pass
-            try:
-                obj.ekspor(tmp.name)
-                with open(tmp.name, "rb") as f:
-                    data_ekspor = f.read()
-            finally:
-                os.unlink(tmp.name)
-            tombol_unduh("Unduh daftar ini", data_ekspor, file_name=os.path.basename(path_daftar),
-                         key=f"unduh_{kunci_daftar}")
-            if tombol("Keluar dari mode admin", key="btn_keluar_admin"):
-                S.admin = False
-                st.rerun()
+                    updated = engine.pemeriksa_nomor.laporkan_tag(no_tag.strip(), tag_baru.strip())
+                    if S.hasil_nomor is not None and S.hasil_nomor.nomor == updated.nomor:
+                        S.hasil_nomor = updated
+                    st.success(
+                        f"Tag '{tag_baru.strip()}' tersimpan untuk nomor {updated.nomor} "
+                        f"(Status saat ini: {updated.status}, Skor: {updated.skor_risiko}/100)."
+                    )
 
 # ============================================================================= tab: riwayat
 with tab_riwayat:
@@ -585,94 +514,62 @@ with tab_riwayat:
             st.markdown("**Jenis penipuan yang terdeteksi**")
             st.bar_chart(pd.DataFrame({"Jumlah": dict(tren)}))
 
-        pilih = st.multiselect("Tampilkan tingkat", ["BAHAYA", "WASPADA", "AMAN"],
-                               default=["BAHAYA", "WASPADA", "AMAN"], format_func=LABEL.get)
+        pilih = st.multiselect(
+            "Tampilkan tingkat",
+            ["BAHAYA", "WASPADA", "AMAN"],
+            default=["BAHAYA", "WASPADA", "AMAN"],
+            format_func=LABEL.get,
+        )
         df = pd.DataFrame(rw[::-1])
-        df = df[df["tingkat"].isin(pilih)].rename(columns={
-            "waktu": "Waktu", "skor": "Skor", "tingkat": "Tingkat", "jenis": "Jenis",
-            "domain": "Domain", "nomor": "Nomor", "cuplikan": "Cuplikan"})
+        df = df[df["tingkat"].isin(pilih)].rename(
+            columns={
+                "waktu": "Waktu",
+                "skor": "Skor",
+                "tingkat": "Tingkat",
+                "jenis": "Jenis",
+                "url": "URL",
+                "nomor": "Nomor",
+                "cuplikan": "Cuplikan",
+            }
+        )
         st.dataframe(df, hide_index=True)
         kd, kh = st.columns(2)
         with kd:
-            tombol_unduh("Unduh riwayat (.csv)", df.to_csv(index=False).encode("utf-8"),
-                         file_name="riwayat_scamshield.csv", mime="text/csv")
+            tombol_unduh(
+                "Unduh riwayat (.csv)",
+                df.to_csv(index=False).encode("utf-8"),
+                file_name="riwayat_scamshield.csv",
+                mime="text/csv",
+            )
         with kh:
             if tombol("Hapus riwayat sesi", key="btn_hapus_riwayat"):
                 S.riwayat = []
                 st.rerun()
 
-# ============================================================================= tab: evaluasi
-def jalankan_evaluasi():
-    """Jalankan menu evaluasi bawaan dan ubah keluarannya menjadi tabel."""
-    k = KonsolTangkap()
-    mesin.app.menu_evaluasi.jalankan(replace(mesin.ktx, konsol=k))
-    hasil, judul, baris = [], None, []
-    pola = re.compile(r"^\s+(.+?)\s+(\d+)\s+([\d.]+)%\s+([\d.]+)%\s+([\d.]+)%$")
-    for teks in k.baris:
-        m = pola.match(teks)
-        if m:
-            baris.append({"Metode": m.group(1), "Ambang": int(m.group(2)), "Precision": float(m.group(3)),
-                          "Recall": float(m.group(4)), "Akurasi": float(m.group(5))})
-        elif teks.strip() and not teks.startswith(" ") and not teks.startswith("Menghitung"):
-            if baris:
-                hasil.append((judul, pd.DataFrame(baris)))
-            judul, baris = teks.strip(), []
-    if baris:
-        hasil.append((judul, pd.DataFrame(baris)))
-    return hasil
-
-
-with tab_eval:
-    st.markdown("Bandingkan tiga cara deteksi: **Aturan**, **KNN** (dilatih dari dataset), dan **Gabungan**. "
-                "Prosesnya butuh beberapa detik.")
-    if tombol("Jalankan evaluasi", type="primary", key="btn_eval"):
-        with st.spinner("Menghitung precision, recall, dan akurasi..."):
-            try:
-                S.evaluasi = jalankan_evaluasi()
-            except Exception as e:  # evaluasi tidak boleh menjatuhkan seluruh halaman
-                S.evaluasi = None
-                st.error(f"Evaluasi gagal: {e}")
-    if S.evaluasi:
-        for judul, tabel in S.evaluasi:
-            with kotak():
-                st.markdown(f"**{judul}**")
-                st.dataframe(tabel.style.format({"Precision": "{:.1f}%", "Recall": "{:.1f}%", "Akurasi": "{:.1f}%"}),
-                             hide_index=True)
-                st.bar_chart(tabel.set_index("Metode")[["Precision", "Recall", "Akurasi"]])
-        st.caption("Precision: dari pesan yang ditandai penipuan, berapa persen yang benar. Recall: dari semua "
-                   "penipuan, berapa persen yang tertangkap. Hasil pada contoh pesan buatan tim terlalu optimistis "
-                   "karena aturan disusun sambil melihat contoh itu; jangan dipakai sebagai klaim akurasi.")
-    else:
-        st.info("Tekan **Jalankan evaluasi** untuk melihat hasilnya.")
-
 # ============================================================================= tab: tentang
 with tab_info:
     st.markdown("### Cara membaca skor")
-    st.markdown('<div class="skala"><span class="a">0 sampai 39: Aman</span>'
-                '<span class="w">40 sampai 69: Waspada</span><span class="b">70 sampai 100: Bahaya</span></div>',
-                unsafe_allow_html=True)
+    st.markdown(
+        '<div class="skala"><span class="a">0 sampai 39: Aman</span>'
+        '<span class="w">40 sampai 69: Waspada</span><span class="b">70 sampai 100: Bahaya</span></div>',
+        unsafe_allow_html=True,
+    )
     st.markdown("### Cara kerja")
-    st.markdown("- **Aturan**: mengenali tautan pendek, bahasa mendesak, permintaan data atau transfer, dan pola "
-                "penipuan lain.\n"
-                "- **Daftar hitam dan putih**: domain dan nomor yang pernah dilaporkan atau yang tepercaya.\n"
-                "- **Model KNN**: membandingkan pesanmu dengan ribuan pesan spam dan pesan biasa.\n"
-                "- Ketiganya digabung menjadi satu skor, lalu dijelaskan alasannya.")
+    st.markdown(
+        "- **Deteksi Spam (`xlm-roberta`)**: model AI multibahasa untuk mengenali pola pesan spam.\n"
+        "- **Deteksi Scam & Kata Kunci**: menggabungkan skor model teks dengan indikator urgensi, hadiah, "
+        "permintaan OTP/PIN, atau transfer.\n"
+        "- **Deteksi Link Phishing (`urlbert`)**: memeriksa tautan menggunakan model klasifikasi URL serta "
+        "whitelist/blacklist domain.\n"
+        "- **Cek Nomor ala GetContact**: memeriksa reputasi nomor telepon berdasarkan tag kontak di `data/tags_nomor.json`."
+    )
     st.markdown("### Kenali tanda penipuan")
-    st.markdown("- Memaksa bertindak cepat (\"dalam 24 jam\", \"sekarang juga\").\n"
-                "- Meminta OTP, PIN, atau kata sandi.\n"
-                "- Tautan pendek atau domain aneh yang menyerupai merek resmi.\n"
-                "- Mengaku kerabat dengan nomor baru lalu minta uang.\n"
-                "- Hadiah atau untung besar yang minta biaya di depan.")
+    st.markdown(
+        "- Memaksa bertindak cepat (\"dalam 24 jam\", \"sekarang juga\").\n"
+        "- Meminta OTP, PIN, atau kata sandi.\n"
+        "- Tautan pendek atau domain aneh yang menyerupai merek resmi.\n"
+        "- Mengaku kerabat dengan nomor baru lalu minta uang.\n"
+        "- Hadiah atau untung besar yang minta biaya di depan."
+    )
     with st.expander("Sudah terlanjur klik atau transfer?"):
         panduan_terlanjur()
-    st.markdown("### Batasan")
-    st.markdown("ScamShield alat bantu, bukan jaminan. Hasil bisa keliru, terutama untuk pola penipuan baru. "
-                "Aplikasi hanya menilai teks atau nomor yang kamu masukkan dan tidak membaca WhatsApp atau SMS-mu. "
-                "Jika ragu, hubungi lembaga terkait lewat kanal resmi dan jangan membalas atau mengklik tautan dari pesan itu.")
-    st.markdown("### Status sistem")
-    s1, s2, s3, s4 = st.columns(4)
-    s1.metric("Domain hitam", len(mesin.daftar["domain_hitam"][0]))
-    s2.metric("Domain putih", len(mesin.daftar["domain_putih"][0]))
-    s3.metric("Nomor hitam", len(mesin.daftar["nomor_hitam"][0]))
-    s4.metric("Nomor putih", len(mesin.daftar["nomor_putih"][0]))
-    st.caption("Sumber cek nomor: " + ", ".join(mesin.pemeriksa.nama_sumber))
